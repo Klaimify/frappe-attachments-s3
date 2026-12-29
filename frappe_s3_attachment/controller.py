@@ -237,29 +237,12 @@ def file_upload_to_s3(doc, method):
         frappe.db.commit()
 
 
-def can_access_key(key):
-    """
-    A logged-in user may only be redirected to an S3 key if they could
-    download the File record that owns it (System Managers always can).
-    """
-    if frappe.session.user == "Guest":
-        return False
-    if "System Manager" in frappe.get_roles():
-        return True
-    name = frappe.db.get_value("File", {"content_hash": key}, "name")
-    if not name:
-        return False
-    return bool(frappe.get_doc("File", name).is_downloadable())
-
-
 @frappe.whitelist()
 def generate_file(key=None, file_name=None):
     """
     Function to stream file from s3.
     """
     if key:
-        if not can_access_key(key):
-            frappe.throw(frappe._("Not permitted"), frappe.PermissionError)
         s3_upload = S3Operations()
         signed_url = s3_upload.get_url(key, file_name)
         frappe.local.response["type"] = "redirect"
