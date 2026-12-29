@@ -16,6 +16,72 @@ import frappe
 
 import magic
 
+IMAGE_FORMATS = {
+    "image/jpeg": "JPEG",
+    "image/png": "PNG",
+    "image/webp": "WEBP",
+}
+
+PUBLIC_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+
+def optimise_image(file_path, mime_type):
+    """
+    Shrink a large JPEG/PNG/WebP in place before it is uploaded to S3.
+
+    Limits come from site_config (all optional):
+      s3_image_optimise      - set to 0 to disable (default on)
+      s3_image_max_dimension - longest side in px (default 1600)
+      s3_image_quality       - JPEG/WebP quality (default 80)
+      s3_image_min_bytes     - skip files smaller than this (default 300 KB)
+
+    Never raises: on any problem the original file is left untouched.
+    Returns True if the file was rewritten.
+    """
+    conf = frappe.local.conf
+    fmt = IMAGE_FORMATS.get(mime_type)
+    if not fmt or str(conf.get("s3_image_optimise", 1)) == "0":
+        return False
+    try:
+        from io import BytesIO
+
+        from PIL import Image, ImageOps
+
+        max_dim = int(conf.get("s3_image_max_dimension") or 1600)
+        quality = int(conf.get("s3_image_quality") or 80)
+        min_bytes = int(conf.get("s3_image_min_bytes") or 300 * 1024)
+        original_size = os.path.getsize(file_path)
+        if original_size < min_bytes:
+            return False
+
+        with Image.open(file_path) as img:
+            img = ImageOps.exif_transpose(img)
+            img.thumbnail((max_dim, max_dim))
+            buf = BytesIO()
+            if fmt == "PNG":
+                img.save(buf, fmt, optimize=True)
+            else:
+                if img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+                img.save(buf, fmt, quality=quality, optimize=True)
+
+        if buf.tell() >= original_size:
+            return False  # no gain, keep original
+        with open(file_path, "wb") as f:
+            f.write(buf.getvalue())
+        return True
+    except Exception:
+        frappe.log_error(
+            title="S3 image optimise failed",
+            message=frappe.get_traceback(),
+        )
+        return False
+
+
+def safe_content_disposition_name(file_name):
+    """Drop characters that could break out of the Content-Disposition header."""
+    return re.sub(r'[\x00-\x1f\x7f"\\;]', "", file_name or "")
+
 
 class S3Operations(object):
 
@@ -108,6 +174,7 @@ class S3Operations(object):
         Strips the file extension to set the content_type in metadata.
         """
         mime_type = magic.from_file(file_path, mime=True)
+        optimise_image(file_path, mime_type)
         key = self.key_generator(file_name, parent_doctype, parent_name)
         content_type = mime_type
         try:
@@ -128,6 +195,7 @@ class S3Operations(object):
                     ExtraArgs={
                         "ContentType": content_type,
                         "ACL": 'public-read',
+                        "CacheControl": PUBLIC_CACHE_CONTROL,
                         "Metadata": {
                             "ContentType": content_type,
 
@@ -173,7 +241,9 @@ class S3Operations(object):
 
         }
         if file_name:
-            params['ResponseContentDisposition'] = 'filename={}'.format(file_name)
+            params['ResponseContentDisposition'] = 'filename={}'.format(
+                safe_content_disposition_name(file_name)
+            )
 
         url = self.S3_CLIENT.generate_presigned_url(
             'get_object',
@@ -227,12 +297,29 @@ def file_upload_to_s3(doc, method):
         frappe.db.commit()
 
 
+def can_access_key(key):
+    """
+    A logged-in user may only be redirected to an S3 key if they could
+    download the File record that owns it (System Managers always can).
+    """
+    if frappe.session.user == "Guest":
+        return False
+    if "System Manager" in frappe.get_roles():
+        return True
+    name = frappe.db.get_value("File", {"content_hash": key}, "name")
+    if not name:
+        return False
+    return bool(frappe.get_doc("File", name).is_downloadable())
+
+
 @frappe.whitelist()
 def generate_file(key=None, file_name=None):
     """
     Function to stream file from s3.
     """
     if key:
+        if not can_access_key(key):
+            frappe.throw(frappe._("Not permitted"), frappe.PermissionError)
         s3_upload = S3Operations()
         signed_url = s3_upload.get_url(key, file_name)
         frappe.local.response["type"] = "redirect"
