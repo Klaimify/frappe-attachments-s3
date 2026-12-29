@@ -16,6 +16,13 @@ import frappe
 
 import magic
 
+PUBLIC_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+
+def safe_content_disposition_name(file_name):
+    """Drop characters that could break out of the Content-Disposition header."""
+    return re.sub(r'[\x00-\x1f\x7f"\\;]', "", file_name or "")
+
 
 class S3Operations(object):
 
@@ -128,6 +135,7 @@ class S3Operations(object):
                     ExtraArgs={
                         "ContentType": content_type,
                         "ACL": 'public-read',
+                        "CacheControl": PUBLIC_CACHE_CONTROL,
                         "Metadata": {
                             "ContentType": content_type,
 
@@ -173,7 +181,9 @@ class S3Operations(object):
 
         }
         if file_name:
-            params['ResponseContentDisposition'] = 'filename={}'.format(file_name)
+            params['ResponseContentDisposition'] = 'filename={}'.format(
+                safe_content_disposition_name(file_name)
+            )
 
         url = self.S3_CLIENT.generate_presigned_url(
             'get_object',
