@@ -16,66 +16,7 @@ import frappe
 
 import magic
 
-IMAGE_FORMATS = {
-    "image/jpeg": "JPEG",
-    "image/png": "PNG",
-    "image/webp": "WEBP",
-}
-
 PUBLIC_CACHE_CONTROL = "public, max-age=31536000, immutable"
-
-
-def optimise_image(file_path, mime_type):
-    """
-    Shrink a large JPEG/PNG/WebP in place before it is uploaded to S3.
-
-    Limits come from site_config (all optional):
-      s3_image_optimise      - set to 0 to disable (default on)
-      s3_image_max_dimension - longest side in px (default 1600)
-      s3_image_quality       - JPEG/WebP quality (default 80)
-      s3_image_min_bytes     - skip files smaller than this (default 300 KB)
-
-    Never raises: on any problem the original file is left untouched.
-    Returns True if the file was rewritten.
-    """
-    conf = frappe.local.conf
-    fmt = IMAGE_FORMATS.get(mime_type)
-    if not fmt or str(conf.get("s3_image_optimise", 1)) == "0":
-        return False
-    try:
-        from io import BytesIO
-
-        from PIL import Image, ImageOps
-
-        max_dim = int(conf.get("s3_image_max_dimension") or 1600)
-        quality = int(conf.get("s3_image_quality") or 80)
-        min_bytes = int(conf.get("s3_image_min_bytes") or 300 * 1024)
-        original_size = os.path.getsize(file_path)
-        if original_size < min_bytes:
-            return False
-
-        with Image.open(file_path) as img:
-            img = ImageOps.exif_transpose(img)
-            img.thumbnail((max_dim, max_dim))
-            buf = BytesIO()
-            if fmt == "PNG":
-                img.save(buf, fmt, optimize=True)
-            else:
-                if img.mode not in ("RGB", "L"):
-                    img = img.convert("RGB")
-                img.save(buf, fmt, quality=quality, optimize=True)
-
-        if buf.tell() >= original_size:
-            return False  # no gain, keep original
-        with open(file_path, "wb") as f:
-            f.write(buf.getvalue())
-        return True
-    except Exception:
-        frappe.log_error(
-            title="S3 image optimise failed",
-            message=frappe.get_traceback(),
-        )
-        return False
 
 
 def safe_content_disposition_name(file_name):
@@ -174,7 +115,6 @@ class S3Operations(object):
         Strips the file extension to set the content_type in metadata.
         """
         mime_type = magic.from_file(file_path, mime=True)
-        optimise_image(file_path, mime_type)
         key = self.key_generator(file_name, parent_doctype, parent_name)
         content_type = mime_type
         try:
